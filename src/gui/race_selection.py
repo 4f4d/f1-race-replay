@@ -1,6 +1,7 @@
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QComboBox, QPushButton, QTreeWidget, QTreeWidgetItem, QMessageBox
+    QLabel, QComboBox, QPushButton, QTreeWidget, QTreeWidgetItem, QMessageBox,
+    QCheckBox, QSpinBox
 )
 from PySide6.QtWidgets import QProgressDialog
 from PySide6.QtCore import QThread, Signal, Qt, QTimer
@@ -39,11 +40,16 @@ class FetchScheduleWorker(QThread):
             self.error.emit(str(e))
 
 class RaceSelectionWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, offline_cache=False):
         super().__init__()
+        self.offline_cache = bool(offline_cache)
         self.worker = None
         self.loading_session = False
         self.selected_session_title = None
+        if self.offline_cache:
+            os.environ["F1_RACE_REPLAY_OFFLINE"] = "1"
+            from src.f1_data import enable_cache
+            enable_cache()
         self.current_year = get_season()
         self.selected_year=self.current_year 
 
@@ -52,7 +58,8 @@ class RaceSelectionWindow(QMainWindow):
         self.resize(1000, 700)
         self.setMinimumSize(800, 600)
         self.setWindowState(self.windowState())
-        QTimer.singleShot(0, lambda: prompt_sign_in(self))
+        if not self.offline_cache:
+            QTimer.singleShot(0, lambda: prompt_sign_in(self))
 
     def _setup_ui(self):
         central_widget = QWidget()
@@ -84,6 +91,32 @@ class RaceSelectionWindow(QMainWindow):
         header_layout.addWidget(settings_btn)
         main_layout.addLayout(header_layout)
 
+        offline_layout = QHBoxLayout()
+        self.offline_checkbox = QCheckBox("Use cached data only")
+        self.offline_checkbox.setChecked(self.offline_cache)
+        self.offline_year = QSpinBox()
+        self.offline_year.setRange(2018, self.current_year)
+        self.offline_year.setValue(self.current_year)
+        self.offline_round = QSpinBox()
+        self.offline_round.setRange(1, 30)
+        self.offline_round.setValue(1)
+        self.offline_session = QComboBox()
+        self.offline_session.addItems(["Race", "Sprint", "Qualifying", "Sprint Qualifying", "FP1", "FP2", "FP3"])
+        self.offline_play = QPushButton("Play cached session")
+        self.offline_play.clicked.connect(self._play_offline_selection)
+        self.cached_controls = (self.offline_year, self.offline_round, self.offline_session, self.offline_play)
+        for control in self.cached_controls:
+            control.setEnabled(self.offline_cache)
+        offline_layout.addWidget(self.offline_checkbox)
+        offline_layout.addWidget(QLabel("Year"))
+        offline_layout.addWidget(self.offline_year)
+        offline_layout.addWidget(QLabel("Round"))
+        offline_layout.addWidget(self.offline_round)
+        offline_layout.addWidget(self.offline_session)
+        offline_layout.addWidget(self.offline_play)
+        main_layout.addLayout(offline_layout)
+        self.offline_checkbox.toggled.connect(self._set_offline_cache)
+
         # Year selection
         year_layout = QHBoxLayout()
         year_label = QLabel("Select Year:")
@@ -95,6 +128,7 @@ class RaceSelectionWindow(QMainWindow):
 
         self.year_combo.setCurrentText(str(self.current_year))
         self.year_combo.currentTextChanged.connect(self.load_by_year)
+        self.year_combo.setEnabled(not self.offline_cache)
 
         year_layout.addWidget(year_label)
         year_layout.addWidget(self.year_combo)
@@ -105,8 +139,10 @@ class RaceSelectionWindow(QMainWindow):
         place_label=QLabel("Select Race:")
         self.place_combo=QComboBox()
         self.place_combo.addItem("All Races")
-        self.place_combo.addItems(get_all_unique_race_names())
+        if not self.offline_cache:
+            self.place_combo.addItems(get_all_unique_race_names())
         self.place_combo.currentTextChanged.connect(self.load_by_place)
+        self.place_combo.setEnabled(not self.offline_cache)
 
 
         place_layout.addWidget(place_label)
@@ -151,7 +187,53 @@ class RaceSelectionWindow(QMainWindow):
         # Load initial schedule
         # hide sessions panel until a weekend is selected
         self.session_panel.hide()
-        self.load_schedule(year=self.current_year)
+        if not self.offline_cache:
+            self.load_schedule(year=self.current_year)
+        else:
+            self.schedule_tree.addTopLevelItem(QTreeWidgetItem([
+                "", "Offline mode", "Choose a cached year, round, and session above", ""
+            ]))
+
+    def _set_offline_cache(self, enabled):
+        self.offline_cache = bool(enabled)
+        for control in self.cached_controls:
+            control.setEnabled(enabled)
+        self.session_panel.hide()
+        self.year_combo.setEnabled(not enabled)
+        self.place_combo.setEnabled(not enabled)
+        if enabled:
+            os.environ["F1_RACE_REPLAY_OFFLINE"] = "1"
+        else:
+            os.environ.pop("F1_RACE_REPLAY_OFFLINE", None)
+        try:
+            from src.f1_data import enable_cache
+            enable_cache()
+        except Exception as exc:
+            QMessageBox.warning(self, "Cache setup", f"Could not configure the data cache:\n{exc}")
+        if enabled:
+            self.schedule_tree.clear()
+            self.schedule_tree.addTopLevelItem(QTreeWidgetItem([
+                "", "Offline mode", "Choose a cached year, round, and session above", ""
+            ]))
+        else:
+            if self.place_combo.count() == 1:
+                self.place_combo.addItems(get_all_unique_race_names())
+            self.load_schedule(year=self.selected_year or self.current_year)
+
+    def _play_offline_selection(self):
+        if not self.offline_cache:
+            QMessageBox.information(self, "Offline replay", "Turn on 'Use cached data only' before launching a cached replay.")
+            return
+        labels = {
+            "Race": "R", "Sprint": "S", "Qualifying": "Q",
+            "Sprint Qualifying": "SQ", "FP1": "FP1", "FP2": "FP2", "FP3": "FP3",
+        }
+        event = {
+            "year": self.offline_year.value(),
+            "round_number": self.offline_round.value(),
+            "offline_cache": True,
+        }
+        self._start_selected_session(event, self.offline_session.currentText(), labels[self.offline_session.currentText()])
         
     def load_schedule(self, year=None, events=None):
         if self.loading_session:
@@ -182,6 +264,8 @@ class RaceSelectionWindow(QMainWindow):
         self.loading_session=False
 
     def load_by_year(self, year_text):
+        if self.offline_cache:
+            return
         if self.loading_session:
             return
         
@@ -203,6 +287,8 @@ class RaceSelectionWindow(QMainWindow):
         self.load_schedule(year=self.selected_year)
 
     def load_by_place(self,race_name):
+        if self.offline_cache:
+            return
         if race_name=="All Races":
             if self.selected_year is not None:
                 self.load_schedule(year=self.selected_year)
@@ -220,6 +306,9 @@ class RaceSelectionWindow(QMainWindow):
         self.load_schedule(events=events)
 
     def populate_schedule(self, events):
+        if self.offline_cache:
+            self.loading_session = False
+            return
         for event in events:
             # Ensure all columns are strings (QTreeWidgetItem expects text)
             round_str = str(event.get("round_number", ""))
@@ -242,6 +331,8 @@ class RaceSelectionWindow(QMainWindow):
 
     def on_race_clicked(self, item, column):
         ev = item.data(0, Qt.UserRole)
+        if not isinstance(ev, dict):
+            return
         # ensure the sessions panel is visible when a race is selected
         try:
             self.session_panel.show()
@@ -344,9 +435,17 @@ class RaceSelectionWindow(QMainWindow):
         `--sprint-qualifying`, `--sprint`. Runs the command detached so the
         Qt UI remains responsive.
         """
-        if not prompt_sign_in(self):
+        if not self.offline_cache and not prompt_sign_in(self):
             return
 
+        session_code = {
+            "Race": "R", "Qualifying": "Q", "Sprint Qualifying": "SQ",
+            "Sprint": "S", "FP1": "FP1", "FP2": "FP2", "FP3": "FP3",
+        }.get(session_label, "R")
+        self._start_selected_session(ev, session_label, session_code)
+
+    def _start_selected_session(self, ev, session_label, session_code):
+        """Load a selected session and launch its replay process."""
         try:
             year = ev.get("year") or self.selected_year
         except Exception:
@@ -380,6 +479,8 @@ class RaceSelectionWindow(QMainWindow):
             cmd.append(flag)
         if "--verbose" in sys.argv:
             cmd.append("--verbose")
+        if self.offline_cache:
+            cmd.append("--offline-cache")
         # Show a modal loading dialog and load the session in a background thread.
         dlg = QProgressDialog("Loading session data...", None, 0, 0, self)
         dlg.setWindowTitle("Loading")
@@ -390,26 +491,16 @@ class RaceSelectionWindow(QMainWindow):
         dlg.show()
         QApplication.processEvents()
 
-        # Map label -> fastf1 session type code
-        session_code = 'R'
-        if session_label == "Qualifying":
-            session_code = 'Q'
-        elif session_label == "Sprint Qualifying":
-            session_code = 'SQ'
-        elif session_label == "Sprint":
-            session_code = 'S'
-        elif session_label in ["FP1", "FP2", "FP3"]:
-            session_code = session_label
-
         class FetchSessionWorker(QThread):
             result = Signal(object)
             error = Signal(str)
 
-            def __init__(self, year, round_no, session_type, parent=None):
+            def __init__(self, year, round_no, session_type, offline_cache=False, parent=None):
                 super().__init__(parent)
                 self.year = year
                 self.round_no = round_no
                 self.session_type = session_type
+                self.offline_cache = offline_cache
 
             def run(self):
                 try:
@@ -418,18 +509,27 @@ class RaceSelectionWindow(QMainWindow):
                         enable_cache()
                     except Exception:
                         pass
-                    sess = load_session(self.year, self.round_no, self.session_type)
+                    sess = load_session(
+                        self.year, self.round_no, self.session_type,
+                        offline_cache=self.offline_cache,
+                    )
                     self.result.emit(sess)
                 except Exception as e:
                     self.error.emit(str(e))
 
         def _on_loaded(session_obj):
+            if session_obj is None:
+                _on_error("FastF1 did not return a session. Check the selected year, round, session, and local cache.")
+                return
             # create a unique ready-file path and pass it to the child
             ready_path = os.path.join(tempfile.gettempdir(), f"f1_ready_{uuid.uuid4().hex}")
             cmd_with_ready = list(cmd) + ["--ready-file", ready_path]
 
             try:
-                proc = subprocess.Popen(cmd_with_ready)
+                child_env = os.environ.copy()
+                if self.offline_cache:
+                    child_env["F1_RACE_REPLAY_OFFLINE"] = "1"
+                proc = subprocess.Popen(cmd_with_ready, env=child_env)
             except Exception as exc:
                 try:
                     dlg.close()
@@ -479,13 +579,16 @@ class RaceSelectionWindow(QMainWindow):
                 pass
             QMessageBox.critical(self, "Load error", f"Failed to load session data:\n{msg}")
 
-        worker = FetchSessionWorker(year, round_no, session_code)
+        worker = FetchSessionWorker(year, round_no, session_code, offline_cache=self.offline_cache)
         worker.result.connect(_on_loaded)
         worker.error.connect(_on_error)
         # Keep a reference so it doesn't get GC'd
         self._session_worker = worker
         worker.start()
     def show_error(self, message):
+        if self.offline_cache:
+            self.loading_session = False
+            return
         QMessageBox.critical(self, "Error", f"Failed to load schedule: {message}")
         self.loading_session = False
 

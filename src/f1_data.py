@@ -2,7 +2,7 @@ import math
 import os
 import pickle
 import sys
-from datetime import timedelta, date
+from datetime import timedelta, date, timezone
 from multiprocessing import Pool, cpu_count
 
 import fastf1
@@ -52,10 +52,83 @@ def enable_cache():
         fastf1.Cache.configure(cache_dir=cache_path)
     else:
         fastf1.Cache.enable_cache(cache_path)
+    # FastF1's offline switch is a cache-backed HTTP policy. It is deliberately
+    # process-wide and also activated from the environment in spawned workers.
+    if os.environ.get("F1_RACE_REPLAY_OFFLINE") == "1":
+        fastf1.Cache.offline_mode(True)
+        return
+    try:
+        fastf1.Cache.offline_mode(False)
+    except (AttributeError, RuntimeError):
+        pass
+
+
+class IncompleteOfflineCacheError(RuntimeError):
+    """Raised when a cached session lacks data required to render a replay."""
+
+
+def validate_offline_session(session, session_type="R"):
+    """Reject partial FastF1 sessions before replay code consumes them."""
+    missing = []
+
+    def populated(value):
+        if value is None:
+            return False
+        try:
+            if hasattr(value, "empty"):
+                return not value.empty
+            if isinstance(value, dict):
+                return any(populated(item) for item in value.values())
+            return bool(value)
+        except Exception:
+            return False
+
+    for label, property_name in (
+        ("timing and lap data", "laps"),
+        ("driver results", "results"),
+        ("car telemetry", "car_data"),
+        ("track positions", "pos_data"),
+        ("weather", "weather_data"),
+        ("track status", "track_status"),
+    ):
+        try:
+            value = getattr(session, property_name)
+            if not populated(value):
+                missing.append(label)
+        except Exception:
+            missing.append(label)
+
+    if not missing and session_type in ("R", "S"):
+        # A cached position table may exist but still lack timestamps needed
+        # to merge it with the car data for the reference lap.
+        try:
+            fastest = session.laps.pick_fastest()
+            reference = fastest.get_telemetry() if fastest is not None else None
+            if not populated(reference) or not {"X", "Y", "Distance"}.issubset(reference.columns):
+                missing.append("usable fastest-lap telemetry")
+        except Exception as exc:
+            missing.append(f"usable fastest-lap telemetry ({exc})")
+
+    if missing:
+        raise IncompleteOfflineCacheError(
+            "Cached session is incomplete. Missing " + ", ".join(missing) +
+            ". This replay needs a complete local FastF1 cache. No network request was made."
+        )
+    return session
 
 
 FPS = 25
 DT = 1 / FPS
+
+
+def _timeline_origin(session, global_t_min):
+    """Convert the first replay frame offset to an absolute UTC timestamp."""
+    if session.t0_date is None:
+        return None
+    t0_date = session.t0_date
+    if t0_date.tzinfo is None:
+        t0_date = t0_date.replace(tzinfo=timezone.utc)
+    return (t0_date + timedelta(seconds=float(global_t_min))).isoformat()
 
 def _get_current_championship_standings(session):
     from fastf1.ergast import Ergast
@@ -305,14 +378,26 @@ def _process_single_driver(args):
     }
 
 
-def load_session(year, round_number, session_type="R"):
+def load_session(year, round_number, session_type="R", offline_cache=False):
     # session_type: 'R' (Race), 'S' (Sprint), 'Q' (Qualifying), 'FP1', 'FP2', 'FP3' etc.
     # Handle cases where 'S' might be incorrect for certain events
     try:
+        if offline_cache:
+            fastf1.Cache.offline_mode(True)
         session = fastf1.get_session(year, round_number, session_type)
         session.load(telemetry=True, weather=True)
+        if offline_cache:
+            validate_offline_session(session, session_type)
         return session
+    except IncompleteOfflineCacheError:
+        raise
     except Exception as e:
+        if offline_cache:
+            raise IncompleteOfflineCacheError(
+                f"Could not load {year} round {round_number} {session_type} from the local cache. "
+                "Confirm the year, round, session, and that the complete session data is cached. "
+                f"FastF1 reported: {e}"
+            ) from e
         # Fallback: if 'S' (Sprint) fails, try 'SQ' (Sprint Qualifying) as some events use different codes
         if session_type == 'S':
             try:
@@ -378,7 +463,18 @@ def get_driver_colors(session):
     return rgb_colors
 
 def get_circuit_rotation(session):
-    circuit = session.get_circuit_info()
+    try:
+        circuit = session.get_circuit_info()
+    except Exception:
+        if os.environ.get("F1_RACE_REPLAY_OFFLINE") == "1":
+            print("Circuit map reference is unavailable offline; using default rotation.")
+            return 0
+        raise
+    if circuit is None:
+        if os.environ.get("F1_RACE_REPLAY_OFFLINE") == "1":
+            print("Circuit map reference is unavailable offline; using default rotation.")
+            return 0
+        return 0
     return circuit.rotation
 
 
@@ -759,9 +855,11 @@ def get_race_telemetry(session, session_type="R"):
                 f"computed_data/{event_name}_{cache_suffix}_telemetry.pkl", "rb"
             ) as f:
                 frames = pickle.load(f)
-                print(f"Loaded precomputed {cache_suffix} telemetry data.")
-                print("The replay should begin in a new window shortly!")
-                return frames
+                if not os.environ.get("F1RADIO_FILE") or "timeline_origin" in frames:
+                    print(f"Loaded precomputed {cache_suffix} telemetry data.")
+                    print("The replay should begin in a new window shortly!")
+                    return frames
+                print("Rebuilding older replay frames to align the radio timeline.")
     except FileNotFoundError:
         pass  # Need to compute from scratch
 
@@ -806,6 +904,7 @@ def get_race_telemetry(session, session_type="R"):
     # Ensure we have valid time bounds
     if global_t_min is None or global_t_max is None:
         raise ValueError("No valid telemetry data found for any driver")
+    timeline_origin = _timeline_origin(session, global_t_min)
 
     # 2. Create a timeline (start from zero)
     timeline = np.arange(global_t_min, global_t_max, DT) - global_t_min
@@ -1136,6 +1235,7 @@ def get_race_telemetry(session, session_type="R"):
             "race_control_messages": formatted_rc_messages,
             "total_laps": int(max_lap_number),
             "max_tyre_life": max_tyre_life_map,
+            "timeline_origin": timeline_origin,
         }, f, protocol=pickle.HIGHEST_PROTOCOL)
 
     print("Saved Successfully!")
@@ -1147,6 +1247,7 @@ def get_race_telemetry(session, session_type="R"):
         "race_control_messages": formatted_rc_messages,
         "total_laps": int(max_lap_number),
         "max_tyre_life": max_tyre_life_map,
+        "timeline_origin": timeline_origin,
     }
 
 

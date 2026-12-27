@@ -3,6 +3,7 @@ from src.run_session import run_arcade_replay, launch_insights_menu, launch_tele
 from src.interfaces.qualifying import run_qualifying_replay
 from src.interfaces.practice import run_practice_replay
 import sys
+import os
 from src.cli.race_selection import cli_load
 from src.gui.race_selection import RaceSelectionWindow
 from PySide6.QtWidgets import QApplication
@@ -61,19 +62,29 @@ def _get_session_type(argv: list[str]) -> str:
     return 'R'
 
 
-def main(year=None, round_number=None, playback_speed=1, session_type='R', visible_hud=True, ready_file=None, show_telemetry_viewer=True):
+def main(year=None, round_number=None, playback_speed=1, session_type='R', visible_hud=True, ready_file=None, show_telemetry_viewer=True, offline_cache=False):
+  if offline_cache:
+    os.environ["F1_RACE_REPLAY_OFFLINE"] = "1"
   # Enable cache for fastf1 before loading anything, so the configured cache location is used
   enable_cache()
 
   print(f"Loading F1 {year} Round {round_number} Session '{session_type}'")
   from src.gui.f1tv_login_dialog import needs_sign_in, SIGN_IN_HINT, DISCLAIMER
-  if needs_sign_in():
+  if not offline_cache and needs_sign_in():
     print(f"{SIGN_IN_HINT} Sign in via the GUI's 'F1TV Sign-in' button and try again.")
     print(DISCLAIMER)
     return
-  session = load_session(year, round_number, session_type)
+  try:
+    session = load_session(year, round_number, session_type, offline_cache=True) if offline_cache else load_session(year, round_number, session_type)
+  except Exception as exc:
+    if offline_cache:
+      print(f"Offline replay unavailable: {exc}")
+      raise SystemExit(2)
+    raise
   if session is None:
     print(f"Unable to load session '{session_type}'.")
+    if offline_cache:
+      raise SystemExit(2)
     return
 
   print(f"Loaded session: {session.event['EventName']} - {session.event['RoundNumber']} - {session_type}")
@@ -121,7 +132,7 @@ def main(year=None, round_number=None, playback_speed=1, session_type='R', visib
 
     try:
         print("Attempting to load qualifying session for track layout...")
-        quali_session = load_session(year, round_number, 'Q')
+        quali_session = None if offline_cache else load_session(year, round_number, 'Q')
         if quali_session is not None and len(quali_session.laps) > 0:
             fastest_quali = quali_session.laps.pick_fastest()
             if fastest_quali is not None:
@@ -164,7 +175,10 @@ def main(year=None, round_number=None, playback_speed=1, session_type='R', visib
     }
 
     # Get championship standings before race
-    current_driver_standings, current_constructors_standings = _get_current_championship_standings(session)
+    if offline_cache:
+      current_driver_standings, current_constructors_standings = {}, {}
+    else:
+      current_driver_standings, current_constructors_standings = _get_current_championship_standings(session)
 
     # Compute standings per lap
     live_driver_standings, live_constructors_standings = get_live_standings(current_driver_standings, current_constructors_standings, session)
@@ -198,13 +212,20 @@ def main(year=None, round_number=None, playback_speed=1, session_type='R', visib
       live_driver_standings=live_driver_standings,
       live_constructors_standings=live_constructors_standings,
       enable_telemetry=True,
-      race_control_messages=race_telemetry.get('race_control_messages', [])
+      race_control_messages=race_telemetry.get('race_control_messages', []),
+      timeline_origin=race_telemetry.get('timeline_origin')
     )
 
 if __name__ == "__main__":
 
   if "--verbose" not in sys.argv:# fastf1 logging is disabled by default
     logging.getLogger("fastf1").setLevel(logging.CRITICAL)
+
+  if "--offline-cache" in sys.argv and any(
+      option in sys.argv for option in ("--cli", "--list-rounds", "--list-sprints")
+  ):
+    print("Offline mode supports --viewer with --year and --round, or the desktop session picker.")
+    sys.exit(2)
 
   if "--cli" in sys.argv:
     # Run the CLI
@@ -253,12 +274,13 @@ if __name__ == "__main__":
       if idx < len(sys.argv):
         ready_file = sys.argv[idx]
 
-    main(year, round_number, playback_speed, session_type=session_type, visible_hud=visible_hud, ready_file=ready_file)
+    offline_cache = "--offline-cache" in sys.argv
+    main(year, round_number, playback_speed, session_type=session_type, visible_hud=visible_hud, ready_file=ready_file, offline_cache=offline_cache)
     sys.exit(0)
 
   # Run the GUI
 
   app = QApplication(sys.argv)
-  win = RaceSelectionWindow()
+  win = RaceSelectionWindow(offline_cache="--offline-cache" in sys.argv)
   win.show()
   sys.exit(app.exec())

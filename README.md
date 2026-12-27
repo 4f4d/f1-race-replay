@@ -4,7 +4,7 @@ A Python application for visualizing Formula 1 race telemetry and replaying race
 
 ![Race Replay Preview](./resources/preview.png)
 
-> **UPDATE**: The latest version of F1 Race Replay supports the paywall implemented by FastF1. Formula 1 have put the data behind their F1TV paywall, so they only want to access telemetry is to log in with your F1TV Account. The functionality of the project remains the same.
+> **Data access** — Fresh protected telemetry requires an eligible F1 TV account. For sessions already stored on this computer, use [cache-only replay](docs/offline-cache.md). An optional [local radio panel](docs/radio.md) reads markers and authorized MP3s from disk. Neither offline feature needs a subscription.
 
 ## Features
 
@@ -32,6 +32,7 @@ A Python application for visualizing Formula 1 race telemetry and replaying race
 - **Drivers' Championship**: **C** to show/hide the live drivers' standings
 - **Constructors' Championship**: **A** to show/hide the live constructors' standings
 - **Controls Help**: **H** to show/hide the controls popup
+- **Local radio** — **T** shows the panel, **M** changes driver, and **Enter** plays the latest visible recording.
 - **Close Window**: **ESC**
 - **Select driver/drivers**: Click to select driver or shift click to select multiple drivers
 

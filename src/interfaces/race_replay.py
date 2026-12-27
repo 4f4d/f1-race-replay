@@ -1,5 +1,8 @@
 import os
 import time
+from datetime import datetime, timedelta, timezone
+import re
+import unicodedata
 import arcade
 import numpy as np
 from scipy.spatial import cKDTree
@@ -33,7 +36,7 @@ class F1RaceReplayWindow(arcade.Window):
                  playback_speed=1.0, driver_colors=None, team_colors=None, circuit_rotation=0.0,
                  left_ui_margin=340, right_ui_margin=260, total_laps=None, visible_hud=True,
                  session_info=None, session=None, enable_telemetry=False, live_driver_standings=None, current_driver_standings=None, current_constructors_standings=None, live_constructors_standings=None,
-                 race_control_messages=None):
+                 race_control_messages=None, timeline_origin=None):
         # Set resizable to True so the user can adjust mid-sim
         super().__init__(SCREEN_WIDTH, SCREEN_HEIGHT, title, resizable=True)
         self.maximize()
@@ -76,6 +79,13 @@ class F1RaceReplayWindow(arcade.Window):
         self._precomputed_status_laps = self._compute_status_laps(frames, track_statuses)
         self.visible_hud = visible_hud # If it displays HUD or not (leaderboard, controls, weather, etc)
         self.session = session
+        self.timeline_origin = self._parse_timeline_origin(timeline_origin)
+        self.radio_session_info = session_info or {}
+        self.radio_timeline = None
+        self.radio_visible = False
+        self.radio_driver_filter = None
+        self._radio_visible_clips = []
+        self._radio_status = "Set F1RADIO_FILE to a local f1radio export"
 
         # Rotation (degrees) to apply to the whole circuit around its centre
         self.circuit_rotation = circuit_rotation
@@ -1326,6 +1336,178 @@ class F1RaceReplayWindow(arcade.Window):
         sy = self.world_scale * y + self.ty
         return sx, sy
 
+    @staticmethod
+    def _parse_timeline_origin(value):
+        if isinstance(value, datetime):
+            origin = value
+        elif isinstance(value, str) and value.strip():
+            try:
+                origin = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        else:
+            return None
+        if origin.tzinfo is None:
+            return None
+        return origin.astimezone(timezone.utc)
+
+    def _load_radio_timeline(self):
+        path = os.environ.get("F1RADIO_FILE")
+        if not path:
+            return
+        if not os.path.isfile(path):
+            self._radio_status = "Radio file not found"
+            return
+        try:
+            from f1radio.replay import RadioTimeline
+            timeline = RadioTimeline.from_file(path)
+            match_error = self._radio_timeline_match_error(timeline)
+            if match_error:
+                self._radio_status = match_error
+                return
+            self.radio_timeline = timeline
+            self._radio_status = f"{len(timeline.clips)} local clips for {timeline.race}"
+        except ImportError:
+            self._radio_status = "Install f1radio 1.2.0+ to load this file"
+        except (OSError, ValueError, TypeError) as exc:
+            self._radio_status = f"Could not read radio file: {exc}"
+
+    def _radio_timeline_match_error(self, timeline):
+        expected_year = self.radio_session_info.get("year")
+        if expected_year is None and self.session is not None:
+            event_date = getattr(getattr(self.session, "event", None), "get", lambda *_: None)("EventDate")
+            expected_year = getattr(event_date, "year", None)
+        if expected_year is None or timeline.year is None:
+            return "Radio file or replay is missing a season, so the session cannot be verified"
+        if int(timeline.year) != int(expected_year):
+            return f"Radio file is for {timeline.year}, replay is {expected_year}"
+
+        candidates = [
+            self.radio_session_info.get("event_name"),
+            self.radio_session_info.get("circuit_name"),
+        ]
+        if self.session is not None:
+            event = getattr(self.session, "event", None)
+            if event is not None:
+                for key in ("EventName", "Location"):
+                    try:
+                        candidates.append(event.get(key))
+                    except (AttributeError, TypeError):
+                        pass
+        race = getattr(timeline, "race", None)
+        if not race or not any(value for value in candidates):
+            return "Radio file or replay is missing an event name, so the session cannot be verified"
+        def normalize(value):
+            decomposed = unicodedata.normalize("NFKD", str(value).casefold())
+            plain = "".join(char for char in decomposed if not unicodedata.combining(char))
+            words = re.findall(r"[a-z0-9]+", plain)
+            return " ".join(word for word in words if word not in {"formula", "one", "f1", "grand", "prix"})
+        target = normalize(race)
+        labels = [normalize(value) for value in candidates if value]
+        if not target or target not in labels:
+            return f"Radio file is for {race}; it does not match this replay"
+
+        expected_session = getattr(self.session, "name", None) if self.session is not None else None
+        radio_session = getattr(timeline, "session_type", None)
+        if not expected_session or not radio_session:
+            return "Radio file or replay is missing a session type, so the session cannot be verified"
+        if normalize(expected_session) != normalize(radio_session):
+            return f"Radio file is for {radio_session}; replay is {expected_session}"
+        return None
+
+    def _radio_clips_at_frame(self):
+        if self.radio_timeline is None or self.timeline_origin is None or not self.frames:
+            self._radio_visible_clips = []
+            return
+        frame = self.frames[max(0, min(int(self.frame_index), self.n_frames - 1))]
+        try:
+            replay_time = self.timeline_origin + timedelta(seconds=float(frame["t"]))
+            clips = self.radio_timeline.visible_at(replay_time)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self._radio_visible_clips = []
+            return
+        clips = list(clips or [])
+        if self.radio_driver_filter is not None:
+            clips = [clip for clip in clips if clip.driver == self.radio_driver_filter]
+        self._radio_visible_clips = clips[-5:]
+
+    def _draw_radio_panel(self):
+        if not self.radio_visible:
+            return
+        width, height = 410, 170
+        left = max(8, (self.width - width) // 2)
+        top = self.height - 100
+        arcade.draw_lrbt_rectangle_filled(left, left + width, top - height, top, (18, 20, 25, 225))
+        label = "TEAM RADIO  ·  LOCAL FILE"
+        if self.radio_timeline is not None:
+            key = getattr(self.radio_timeline, "session_key", None)
+            if key is not None:
+                label += f"  ·  session {key}"
+        # Reuse text layouts while the visible set stays the same.
+        labels = [(label, left + 14, top - 23, 12, (245, 247, 250), True)]
+        if self.radio_timeline is None:
+            lines = [self._radio_status]
+        elif self.timeline_origin is None:
+            lines = ["Replay time origin unavailable. Try --refresh-data."]
+        else:
+            self._radio_clips_at_frame()
+            lines = []
+            if not self._radio_visible_clips:
+                lines.append("No earlier clips for this filter.")
+            for index, clip in enumerate(self._radio_visible_clips):
+                latest = index == len(self._radio_visible_clips) - 1
+                y = top - 47 - index * 18
+                tint = (110, 230, 191) if latest else (205, 211, 222)
+                stamp = self._parse_timeline_origin(getattr(clip, "date", None))
+                timestamp = stamp.strftime("%H:%M:%S UTC") if stamp else clip.time
+                labels.extend([
+                    (timestamp, left + 14, y, 10, tint, False),
+                    (str(clip.driver)[:8], left + 146, y, 10, tint, True),
+                    (f"Lap {clip.lap or '—'}", left + 220, y, 10, tint, False),
+                    ("Audio" if clip.local_path else "Marker", left + 325, y, 10, tint, False),
+                ])
+            action = "Enter plays latest" if (
+                self._radio_visible_clips and self._radio_visible_clips[-1].local_path
+            ) else "T closes"
+            labels.append((f"Driver {self.radio_driver_filter or 'all'}  ·  M cycles  ·  {action}",
+                           left + 14, top - 145, 10, (195, 201, 213), False))
+            if self._radio_status.startswith("Playback failed:"):
+                labels.append((self._radio_status[:57], left + 14, top - 161, 9, (255, 160, 140), False))
+        for index, line in enumerate(lines):
+            text = line if len(line) <= 57 else line[:56] + "…"
+            labels.append((text, left + 14, top - 47 - index * 18, 10, arcade.color.LIGHT_GRAY, False))
+        if getattr(self, "_radio_layout", None) != labels:
+            self._radio_text = [
+                arcade.Text(text, x, y, color, size, bold=bold)
+                for text, x, y, size, color, bold in labels
+            ]
+            self._radio_layout = labels
+        for text in self._radio_text:
+            text.draw()
+
+    def _play_latest_radio_clip(self):
+        if not self.radio_visible:
+            return
+        self._radio_clips_at_frame()
+        if not self._radio_visible_clips:
+            return
+        try:
+            self._radio_visible_clips[-1].play(block=False)
+            self._radio_status = ""
+        except Exception as exc:
+            self._radio_status = f"Playback failed: {exc}"
+
+    def _cycle_radio_driver(self):
+        if not self.radio_visible or self.radio_timeline is None:
+            return
+        drivers = sorted({clip.driver for clip in self.radio_timeline.clips if clip.driver})
+        choices = [None] + drivers
+        try:
+            index = choices.index(self.radio_driver_filter)
+        except ValueError:
+            index = 0
+        self.radio_driver_filter = choices[(index + 1) % len(choices)]
+
     def _format_wind_direction(self, degrees):
         if degrees is None:
             return "N/A"
@@ -1625,6 +1807,7 @@ class F1RaceReplayWindow(arcade.Window):
 
         # Draw Controls popup box
         self.controls_popup_comp.draw(self)
+        self._draw_radio_panel()
         
         # Draw tooltips and overlays on top of everything
         self.progress_bar_comp.draw_overlays(self)
@@ -1726,6 +1909,14 @@ class F1RaceReplayWindow(arcade.Window):
             if self.degradation_integrator:
                 self.degradation_integrator.clear_cache()
             self.race_controls_comp.flash_button('rewind')
+        elif symbol == arcade.key.T:
+            self.radio_visible = not self.radio_visible
+            if self.radio_visible and self.radio_timeline is None:
+                self._load_radio_timeline()
+        elif symbol == arcade.key.M:
+            self._cycle_radio_driver()
+        elif symbol in (arcade.key.ENTER, arcade.key.NUM_ENTER):
+            self._play_latest_radio_clip()
         elif symbol == arcade.key.D:
             self.toggle_drs_zones = not self.toggle_drs_zones
         elif symbol == arcade.key.L:

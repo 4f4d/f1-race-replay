@@ -199,3 +199,26 @@ def test_panel_is_loaded_on_demand_and_restart_hides_future_clips(monkeypatch):
     window.on_key_press(arcade.key.T, 0)
     loader.assert_called_once()
     assert window.paused and window.playback_speed == 256
+
+
+def test_panel_stays_in_left_margin_and_reuses_text_layout(monkeypatch):
+    import arcade
+
+    panel, text = Mock(), Mock()
+    monkeypatch.setattr(arcade, "draw_lrbt_rectangle_filled", panel)
+    monkeypatch.setattr(arcade, "Text", text)
+    window = SimpleNamespace(
+        height=720, radio_visible=True, radio_timeline=None, _radio_top=404,
+        _radio_status="Radio file is for another session. Check the date and the session label.",
+    )
+    F1RaceReplayWindow._draw_radio_panel(window)
+    left, right, bottom, top, _ = panel.call_args.args
+    assert 0 <= left < right <= 340
+    assert 0 < bottom < top <= window.height - 300
+    created = text.call_count
+    assert created > 1
+    for call in text.call_args_list:
+        _, x, y, *_ = call.args
+        assert left < x < right and bottom < y < top
+    F1RaceReplayWindow._draw_radio_panel(window)
+    assert text.call_count == created

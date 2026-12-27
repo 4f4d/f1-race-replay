@@ -3,6 +3,7 @@ import time
 from datetime import datetime, timedelta, timezone
 import re
 import unicodedata
+from textwrap import wrap
 import arcade
 import numpy as np
 from scipy.spatial import cKDTree
@@ -1434,15 +1435,15 @@ class F1RaceReplayWindow(arcade.Window):
     def _draw_radio_panel(self):
         if not self.radio_visible:
             return
-        width, height = 410, 170
-        left = max(8, (self.width - width) // 2)
-        top = self.height - 100
+        width, height = 302, 170
+        left = 18
+        top = getattr(self, "_radio_top", self.height - 146)
         arcade.draw_lrbt_rectangle_filled(left, left + width, top - height, top, (18, 20, 25, 225))
-        label = "TEAM RADIO  ·  LOCAL FILE"
+        label = "TEAM RADIO  ·  LOCAL"
         if self.radio_timeline is not None:
             key = getattr(self.radio_timeline, "session_key", None)
             if key is not None:
-                label += f"  ·  session {key}"
+                label += f"  ·  #{key}"
         # Reuse text layouts while the visible set stays the same.
         labels = [(label, left + 14, top - 23, 12, (245, 247, 250), True)]
         if self.radio_timeline is None:
@@ -1462,19 +1463,19 @@ class F1RaceReplayWindow(arcade.Window):
                 timestamp = stamp.strftime("%H:%M:%S UTC") if stamp else clip.time
                 labels.extend([
                     (timestamp, left + 14, y, 10, tint, False),
-                    (str(clip.driver)[:8], left + 146, y, 10, tint, True),
-                    (f"Lap {clip.lap or '—'}", left + 220, y, 10, tint, False),
-                    ("Audio" if clip.local_path else "Marker", left + 325, y, 10, tint, False),
+                    (str(clip.driver)[:5], left + 121, y, 10, tint, True),
+                    (f"Lap {clip.lap or '—'}", left + 174, y, 10, tint, False),
+                    ("Audio" if clip.local_path else "Marker", left + 240, y, 10, tint, False),
                 ])
-            action = "Enter plays latest" if (
+            action = "Enter plays" if (
                 self._radio_visible_clips and self._radio_visible_clips[-1].local_path
             ) else "T closes"
             labels.append((f"Driver {self.radio_driver_filter or 'all'}  ·  M cycles  ·  {action}",
                            left + 14, top - 145, 10, (195, 201, 213), False))
             if self._radio_status.startswith("Playback failed:"):
-                labels.append((self._radio_status[:57], left + 14, top - 161, 9, (255, 160, 140), False))
-        for index, line in enumerate(lines):
-            text = line if len(line) <= 57 else line[:56] + "…"
+                labels.append((self._radio_status[:40], left + 14, top - 161, 9, (255, 160, 140), False))
+        messages = [part for line in lines for part in wrap(line, width=35)]
+        for index, text in enumerate(messages[:5]):
             labels.append((text, left + 14, top - 47 - index * 18, 10, arcade.color.LIGHT_GRAY, False))
         if getattr(self, "_radio_layout", None) != labels:
             self._radio_text = [
@@ -1764,9 +1765,16 @@ class F1RaceReplayWindow(arcade.Window):
         # Weather component (set info then draw)
         weather_info = frame.get("weather") if frame else None
         self.weather_comp.set_info(weather_info)
-        self.weather_comp.draw(self)
-        # optionally expose weather_bottom for driver info layout
-        self.weather_bottom = self.height - 170 - 130 if (weather_info or self.has_weather) else None
+        # Keep radio in the left HUD column. In short windows the two
+        # panels share a slot so the circuit remains unobstructed.
+        show_weather = not self.radio_visible or self.height >= 600
+        if show_weather:
+            self.weather_comp.draw(self)
+        self.weather_bottom = self.height - 300 if show_weather and (weather_info or self.has_weather) else None
+        if self.radio_visible:
+            self._radio_top = (self.weather_bottom or self.height - 130) - 16
+            self.weather_bottom = self._radio_top - 170
+            self._draw_radio_panel()
 
         # Draw leaderboard via component
         driver_list = []
@@ -1807,7 +1815,6 @@ class F1RaceReplayWindow(arcade.Window):
 
         # Draw Controls popup box
         self.controls_popup_comp.draw(self)
-        self._draw_radio_panel()
         
         # Draw tooltips and overlays on top of everything
         self.progress_bar_comp.draw_overlays(self)
